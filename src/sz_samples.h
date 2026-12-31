@@ -279,6 +279,17 @@ private:
             }
         }
         std::sort(out.begin(), out.end());
+        const size_t old = out.size();                                    // the GreasyCratez standard place, after the others
+        for (const std::string& dir : {mpc::contentPath("Banks"), root + "/Banks"}) {
+            if (DIR* d = opendir(dir.c_str())) {
+                while (dirent* e = readdir(d)) {
+                    const std::string n = e->d_name;
+                    if (n[0] != '.' && isWav(n) && out.size() < 500) out.push_back(dir + "/" + n);
+                }
+                closedir(d);
+            }
+        }
+        std::sort(out.begin() + (long)old, out.end());
         setList(out);
     }
     void setList(const std::vector<std::string>& v)

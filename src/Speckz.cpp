@@ -292,7 +292,7 @@ private:
         i.name = "Speckz";
         i.vendor = "GreasyCratez";
         i.uniqueId = MPC_FOURCC('S', 'p', 'k', 'z');
-        i.version = 2000;
+        i.version = 2010;
         i.isInstrument = true;
         i.numInputs = 0;
         i.numOutputs = 2;
