@@ -262,6 +262,7 @@ public:
             if (out.size() > 11) out = out.substr(0, 10) + ".";
             return true;
         }
+        if (i >= p_br_n1 && i <= p_br_where) { out = files_->row(i - p_br_n1); return true; }
         switch (i) {
         case p_shrink: std::snprintf(b, sizeof b, "x %.2f", (double)shrinkOf(v)); break;
         case p_chance: case p_chaos: case p_freeze: case p_d_fb: case p_d_mix: case p_r_mix: case p_r_size: case p_crush: pc(v); break;
@@ -269,7 +270,12 @@ public:
         case p_trim: std::snprintf(b, sizeof b, "%+.1f dB", (double)(v * 36.f - 18.f)); break;
         case p_d_time: ms(echoSec(v) * 1000.f); break;
         case p_lowcut: if (v <= 0.f) std::snprintf(b, sizeof b, "Off"); else hz(expMap(v, 30.f, 900.f)); break;
-        case p_e_file: out = files_->listName(v); return true;
+        case p_e_file: {                                     // the list while the knob turns, else the lane's own file
+            const float at = turnedAt_.load();
+            out = at >= 0.f && std::fabs(v - at) < 1e-5f ? files_->listName(v) : files_->name(mpc::clamp(getInt(p_lane), 0, 7));
+            if (out.size() > 10) out = out.substr(0, 9) + ".";
+            return true;
+        }
         default: return false;
         }
         out = b;
@@ -286,7 +292,7 @@ private:
         i.name = "Speckz";
         i.vendor = "GreasyCratez";
         i.uniqueId = MPC_FOURCC('S', 'p', 'k', 'z');
-        i.version = 1000;
+        i.version = 2000;
         i.isInstrument = true;
         i.numInputs = 0;
         i.numOutputs = 2;
@@ -419,6 +425,7 @@ private:
     void showLane()
     {
         lane_ = mpc::clamp(getInt(p_lane), 0, 7);
+        turnedAt_.store(-1.f);
         for (int k = 0; k < kLaneStride; ++k) { show(p_e_src + k, getNormalised(laneParam(lane_, k))); last_[laneParam(lane_, k)] = getNormalised(laneParam(lane_, k)); }
         show(p_e_len, getNormalised(lenParam(lane_)));
         show(p_e_rate, getNormalised(rateParam(lane_)));
@@ -431,7 +438,7 @@ private:
     {
         for (int i = 0; i < kNumParams; ++i) last_[i] = getNormalised(i);
         showLane();
-        for (int k = 0; k < 4; ++k) was_[k] = true;          // a held key at load time does nothing
+        for (auto& w : was_) w = true;          // a held key at load time does nothing
         showCrumb();
         newNames_ = true;
     }
@@ -471,18 +478,19 @@ private:
         if (moved(p_pattern)) usePattern(mpc::clamp(getInt(p_pattern), 0, kNumPrograms - 1));
         const bool a = moved(p_eu_steps), b = moved(p_eu_hits), c = moved(p_eu_rot);
         if (a || b || c) euclid();
-        const int keys[4] = {p_dice, p_mutate, p_undo, p_rescan};
-        for (int k = 0; k < 4; ++k) {
+        const int keys[3] = {p_dice, p_mutate, p_undo};
+        for (int k = 0; k < 3; ++k) {
             const bool down = getBool(keys[k]);
             if (down && !was_[k]) {
                 if (k == 0) dice();
                 else if (k == 1) mutate();
-                else if (k == 2) undo();
-                else files_->rescan();
+                else undo();
             }
             was_[k] = down;
         }
+        browserKeys();
         if (moved(p_e_file)) {
+            turnedAt_.store(getNormalised(p_e_file));
             const int n = files_->count(), idx = (int)(get(p_e_file) * (float)n + .5f);
             files_->pick(lane_, idx);
             if (idx > 0) {                                   // a chosen file plays: the lane turns to it
@@ -490,6 +498,39 @@ private:
                 setLane(k_crumb, choiceNorm(p_e_crumb, kCrumbs));
             }
             newNames_ = true;
+        }
+    }
+    // The browser's keys. A touch sets one and the plugin puts it back up, so every tap counts. For 2 s after an open or
+    // a load they come from the host, not from a finger.
+    void browserKeys()
+    {
+        const int keys[gcb::kKeys] = {p_br_1, p_br_2, p_br_3, p_br_4, p_br_5, p_br_6, p_br_7, p_br_8, p_br_up, p_br_prev, p_br_next, p_rescan};
+        unsigned cmd = 0;
+        for (int k = 0; k < gcb::kKeys; ++k) {
+            if (!getBool(keys[k])) continue;
+            cmd |= 1u << k;
+            show(keys[k], 0.f);
+        }
+        if (cmd && quiet_ <= 0) files_->press(cmd, lane_);
+        for (int l = 0; l < 8; ++l) {
+            float at = 0;
+            if (!files_->tapped(l, at)) continue;
+            const int src = laneParam(l, k_src), crumb = laneParam(l, k_crumb);
+            show(src, choiceNorm(src, CRUMB));               // the lane plays its new file
+            show(crumb, choiceNorm(crumb, kCrumbs));
+            if (l == lane_) {
+                show(p_e_src, getNormalised(src));
+                show(p_e_crumb, getNormalised(crumb));
+                show(p_e_file, at);
+                turnedAt_.store(-1.f);
+                showCrumb();
+            }
+            show(p_name1 + l, getNormalised(p_name1 + l) > .5f ? 0.f : 1.f);     // a label reads again when its value moves
+            if (!running_) playLane(l, .9f, -1, 0.f, false);
+        }
+        if (files_->newRows()) {
+            turnedAt_.store(-1.f);                           // another folder: the File window names the lane's file again
+            for (int i = p_br_n1; i <= p_br_where; ++i) show(i, getNormalised(i) > .5f ? 0.f : 1.f);
         }
     }
     void setLane(int key, float norm)
@@ -755,10 +796,11 @@ private:
     double beat_ = 0, tempo_ = 120;
     float sr_ = 44100.f;
     uint32_t seed_ = 0x5eed1234u;
-    bool running_ = false, hostWas_ = false, silent_ = false, restoring_ = false, newNames_ = true, was_[4] = {};
+    bool running_ = false, hostWas_ = false, silent_ = false, restoring_ = false, newNames_ = true, was_[3] = {};
     std::atomic<unsigned> guard_{0};
     unsigned seen_ = 0;
     std::atomic<int> picked_{-1};
+    std::atomic<float> turnedAt_{-1.f};                    // where the File knob was last turned to, -1: not since
     std::atomic<bool> loaded_{false}, haveStaged_{false};
 };
 

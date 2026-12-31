@@ -1,5 +1,5 @@
 """Speckz's own checks against the built native library.   python tests/test.py [group ...]
-groups: quiet timing chance retrig loop euclid pitch clicks pads state stop edit lights programs cpu"""
+groups: browser old_state quiet timing chance retrig loop euclid pitch clicks pads state stop edit lights programs cpu"""
 import sys
 import time
 from pathlib import Path
@@ -554,7 +554,87 @@ def windows():
     check(got[0].endswith("%") and got[1].endswith("%") and got[2].isdigit() and got[3].endswith("%"), "crumb lane: " + ", ".join(got))
 
 
-GROUPS = [resave, windows, files, quiet, timing, chance, retrig, loop, euclid, pitch, clicks, pads, state, stop, edit, lights, programs, cpu]
+def browser():
+    """the FILES page: drives, folders, a tapped WAV in the chosen lane; MPC_USER_FOLDER stands in for Documents"""
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        top = Path(d)
+        (top / "Kits").mkdir()
+        t = np.arange(SR) / SR
+        for n, hz in (("Low", 200), ("High", 1000)):
+            H.write_wav(top / "Kits" / (n + ".wav"), .7 * np.sin(2 * np.pi * hz * t))
+        for i in range(10):
+            H.write_wav(top / ("Take %02d.wav" % i), .5 * np.sin(2 * np.pi * 500 * t))
+        (top / "broken.wav").write_bytes(b"RIFF1234WAVEjunk")
+        (top / "notes.txt").write_text("x")
+        os.environ["MPC_USER_FOLDER"] = str(top)
+        try:
+            p = blank()
+            p.set(lane=2)
+            p.run(2.2)                                       # keys are not a finger's for 2 s after an open
+
+            def rows():
+                return [p.text("br_n%d" % (i + 1)) for i in range(8)]
+
+            def tap(k):
+                p.set(**{k: 1.0})
+                p.run(.05)
+                time.sleep(.25)
+                p.run(.3)
+
+            def tap_row(word):
+                tap("br_%d" % (next(i for i, r in enumerate(rows()) if word in r) + 1))
+            check(rows()[0] == "> Documents" and p.text("br_where").startswith("DRIVES"), "opens on the drives: " + ", ".join(r for r in rows() if r))
+            seen = p.norm("br_n1")
+            tap_row("Documents")
+            check(rows()[0] == "> Kits" and "notes" not in " ".join(rows()) and p.text("br_where").endswith("1/2"), "a folder opens, only folders and WAVs: " + ", ".join(rows()))
+            check(p.norm("br_1") == 0 and p.norm("br_n1") != seen, "the key is back up and the screen is told")
+            first = rows()
+            tap("br_next")
+            check(rows() != first and p.text("br_where").endswith("2/2"), "next page: " + ", ".join(r for r in rows() if r))
+            tap("br_prev")
+            check(rows() == first, "page back")
+            tap_row("Kits")
+            p.set(br_1=1.0)                                  # High.wav; not running, so it sounds at once
+            p.run(.05)
+            time.sleep(.25)
+            x = p.run(.4)
+            check(p.text("l3_src") == "Crumb" and p.text("l3_crumb") == "Your File" and p.text("e_file") == "High" and "High" in p.text("name3"),
+                  "a tapped WAV is lane 3's: %s, %s, %s" % (p.text("br_where"), p.text("e_file"), p.text("name3")))
+            check(peak(x) > .02, "and plays once (%.1f dB)" % H.db(peak(x)))
+            check(p.text("l2_crumb") != "Your File", "other lanes stay")
+            p.set(e_file=1.0)
+            p.run(.05)
+            time.sleep(.25)
+            p.run(.3)
+            check(p.text("e_file") == "Low", "the File knob goes through the open folder: " + p.text("e_file"))
+            tap("br_up")
+            check(rows() == first and p.text("e_file") == "Low", "UP goes back, the lane keeps its file")
+            tap("br_next")
+            tap_row("broken")
+            check(p.text("br_where").startswith("Cannot read") and p.text("e_file") == "Low", "a broken WAV: " + p.text("br_where"))
+            tap("rescan")
+            check(p.text("br_where").startswith("DRIVES"), "DRIVES goes to the top")
+            q = H.Plug()
+            q.restore(p.state())
+            q.run(.3)
+            time.sleep(.3)
+            q.run(.3)
+            check("Low" in q.text("name3"), "a saved project finds the file: " + q.text("name3"))
+        finally:
+            del os.environ["MPC_USER_FOLDER"]
+
+
+def old_state():
+    """a project saved by 0.1.0 (Crumb Kit, lane 3, Volume -7, Size .33, step 3 on)"""
+    q = H.Plug()
+    q.restore((H.ROOT / "tests" / "state-0.1.0.bin").read_bytes())
+    q.run(.5)
+    check(q.text("lane") == "3" and abs(q.norm("e_size") - .33) < 1e-4 and q.norm("s3") == 1 and q.text("volume").startswith("-7"), "a 0.1.0 project opens as saved")
+
+
+GROUPS = [browser, old_state, resave, windows, files, quiet, timing, chance, retrig, loop, euclid, pitch, clicks, pads, state, stop, edit, lights, programs, cpu]
 
 if __name__ == "__main__":
     want = sys.argv[1:]

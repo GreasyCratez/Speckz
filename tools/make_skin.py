@@ -37,8 +37,7 @@ COLUMNS = {
     "steps": [["st_vel", "st_chance", "st_retrig", "st_ramp"], ["st_pitch", "st_loop", "st_lpitch", "e_len"], ["pick", "lane", "show", "e_rate"]],
     "lane": [["e_src", "e_pitch", "e_size", "e_tone"], ["e_shape", "e_extra", "e_scatter", "e_rev"],
              ["e_level", "e_pan", "e_send", "e_snap"], ["eu_steps", "eu_hits", "eu_rot", "dice"]],
-    "files": [["e_crumb", "e_file", "e_tone", "e_snap"], ["e_size", "e_shape", "e_extra", "e_rev"],
-              ["e_src", "e_pitch", "e_level", "rescan"]],
+    "files": [["e_crumb", "e_file", "e_tone", "e_snap"], ["e_size", "e_shape", "e_extra", "e_rev"]],
     "fx": [["d_time", "d_fb", "d_mix", "lowcut"], ["r_mix", "r_size", "crush", "volume"], ["swing", "shrink", "chaos", "play"]],
 }
 TABS = {"lens": "LENS", "steps": "STEPS", "lane": "LANE", "files": "FILES", "fx": "FX"}
@@ -212,10 +211,10 @@ def cell_box(k, win):
     return union(boxes)
 
 
-def label_data(colour, height):
+def label_data(colour, height, just="horizontallyCentred"):
     return obj(("version", 1), ("textStyle", obj(("version", 1),
                ("font", obj(("version", 1), ("name", "Titillium Web"), ("style", "Bold" if height < 30 else "SemiBold"), ("height", float(height)))),
-               ("colour", "ff%02x%02x%02x" % colour), ("justification", "horizontallyCentred verticallyCentred"), ("case", "Original"))),
+               ("colour", "ff%02x%02x%02x" % colour), ("justification", just + " verticallyCentred"), ("case", "Original"))),
                ("type", "Value"), ("handleName", "Data"))
 
 
@@ -249,8 +248,8 @@ class Skin:
         return entry(ident, "Image", img, R % tuple(box), "No", "Show", "Always",
                      invalidating=["IndexedEnabling/%d/%d/%s" % (index, len(choices(p)), H(p))])
 
-    def label(self, ident, p, colour, height, box):
-        return entry(ident, "Label", label_data(colour, height), R % tuple(box), "No", "Show", "Always", remap=[("Data", H(p))])
+    def label(self, ident, p, colour, height, box, just="horizontallyCentred"):
+        return entry(ident, "Label", label_data(colour, height, just), R % tuple(box), "No", "Show", "Always", remap=[("Data", H(p))])
 
     def knob(self, page, k, win):
         box = cell_box(k, win)
@@ -343,6 +342,8 @@ def build_page(sk, name):
         ident = "%s %s %s" % (name, k["param"], k.get("radio", (0,))[0])
         if k.get("radio"):
             kids.append(sk.button(ident, k["param"], on_n, off_n, box, *k["radio"]))
+        elif k.get("tap"):                                 # the plugin puts it back up
+            kids.append(sk.button(ident, k["param"], on_n, off_n, box))
         elif k.get("momentary"):
             kids.append(sk.button(ident, k["param"], on_n, off_n, box, hold=True))
         else:
@@ -454,6 +455,11 @@ def build_page(sk, name):
         kids.append(sk.label("%s slide name %d" % (name, l + 1), "name%d" % (l + 1), DARK, 28 if w > 150 else 26, [s["x"] + 7, s["y"] + 14, w - 16, s["h"] - 28]))
         hits.append(sk.button("%s slide hit %d" % (name, l + 1), "lane", "clear.png", "clear.png", [s["x"], s["y"], s["w"], s["h"]], l, 8))
     for w in page["windows"]:
+        if w.get("text"):                                  # a line of the file browser
+            x, y = int(w["cx"] - w["w"] / 2), int(w["cy"] - w["h"] / 2)
+            kids.append(sk.label("%s %s" % (name, w["text"]), w["text"], (238, 243, 250) if w.get("hit") else (150, 205, 255), 25, [x + 14, y, w["w"] - 20, w["h"]], "left"))
+            if w.get("hit"):
+                hits.append(sk.button("%s %s" % (name, w["hit"]), w["hit"], "clear.png", "clear.png", [x, y, w["w"], w["h"]]))
         if w.get("show"):
             kids.append(sk.label("%s %s" % (name, w["show"]), w["show"], (238, 243, 250), 30, [int(w["cx"] - w["w"] / 2), int(w["cy"] - w["h"] / 2), w["w"], w["h"]]))
     return kids + hits

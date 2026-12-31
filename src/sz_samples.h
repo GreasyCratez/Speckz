@@ -6,20 +6,31 @@
 #pragma once
 
 #include "mpc_plugin.h"
-#include "dsp/wav.h"
+#include "mpc_resources.h"
 #include "sz_params.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
+#include "gc_browser.h"
 
 namespace sz {
+#if defined(_WIN32)
+using namespace winfs;
+#endif
 
 struct Sample {
     std::vector<float> x;               // mono
@@ -64,24 +75,113 @@ inline void findOnsets(Sample& s)
     for (int i = 0; i < 16; ++i) s.onset[i] = (float)(picked[(size_t)(i % (int)picked.size())] * hop) / (float)s.x.size();
 }
 
-inline Sample* readSample(const std::string& path, float maxSeconds = 10.f)
+inline bool isWav(const std::string& n)
 {
-    dsp::WavData w;
-    if (!dsp::loadWav(path, w) || w.numFrames() < 64) return nullptr;
-    Sample* s = new Sample;
-    const size_t n = std::min(w.numFrames(), (size_t)(maxSeconds * w.sampleRate));
-    s->x.assign(n, 0.f);
-    for (int c = 0; c < w.numChannels(); ++c)
-        for (size_t i = 0; i < n; ++i) {
-            const float v = w.channels[(size_t)c][i];
-            if (v == v) s->x[i] += mpc::clamp(v, -4.f, 4.f) / (float)w.numChannels();
+    if (n.size() < 5) return false;
+    std::string e = n.substr(n.size() - 4);
+    for (auto& c : e) c = (char)std::tolower((unsigned char)c);
+    return e == ".wav";
+}
+inline std::string stemOf(const std::string& p)
+{
+    const std::string b = baseName(p);
+    return isWav(b) ? b.substr(0, b.size() - 4) : b;
+}
+inline bool fileThere(const std::string& p)
+{
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (f) std::fclose(f);
+    return f != nullptr;
+}
+// a saved path whose drive has another name now: the same path on every other drive
+inline std::string findAgain(const std::string& path)
+{
+    if (path.empty() || fileThere(path)) return path;
+#if !defined(_WIN32)
+    for (const char* root : {"/media/", "/mnt/"}) {
+        const size_t rl = std::strlen(root);
+        if (path.compare(0, rl, root) != 0) continue;
+        const size_t k = path.find('/', rl);
+        if (k == std::string::npos) continue;
+        for (const char* other : {"/media/", "/mnt/"}) {
+            DIR* d = opendir(other);
+            if (!d) continue;
+            std::string got;
+            while (dirent* e = readdir(d)) {
+                const std::string p = std::string(other) + e->d_name + path.substr(k);
+                if (e->d_name[0] != '.' && fileThere(p)) { got = p; break; }
+            }
+            closedir(d);
+            if (!got.empty()) return got;
         }
-    s->rate = (float)w.sampleRate;
-    findOnsets(*s);
-    return s;
+    }
+#endif
+    return path;
 }
 
-// The user's files: Content/User in the plugin folder and "Speckz Samples" at the top of the plugin's drive.
+// PCM 8/16/24/32 or float32, up to 16 channels, mixed to mono. Reads only the first seconds: a tapped file may be huge.
+inline Sample* readSample(const std::string& path, float maxSeconds = 10.f)
+{
+    struct Closer { std::FILE* f; ~Closer() { if (f) std::fclose(f); } } c{std::fopen(path.c_str(), "rb")};
+    std::FILE* f = c.f;
+    if (!f) return nullptr;
+    auto u16 = [](const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; };
+    auto u32 = [&](const uint8_t* p) { return u16(p) | u16(p + 2) << 16; };
+    uint8_t h[12];
+    if (std::fread(h, 1, 12, f) != 12 || (std::memcmp(h, "RIFF", 4) && std::memcmp(h, "RF64", 4)) || std::memcmp(h + 8, "WAVE", 4)) return nullptr;
+    uint32_t format = 0, channels = 0, rate = 0, bits = 0, len = 0;
+    for (;;) {
+        uint8_t k[8];
+        if (std::fread(k, 1, 8, f) != 8) return nullptr;
+        len = u32(k + 4);
+        if (!std::memcmp(k, "data", 4)) break;
+        if (len > 0x7ffffff0u) return nullptr;
+        size_t skip = (size_t)len + (len & 1u);
+        if (!std::memcmp(k, "fmt ", 4) && len >= 16) {
+            uint8_t m[40] = {};
+            const size_t want = std::min<size_t>(len, 40);
+            if (std::fread(m, 1, want, f) != want) return nullptr;
+            format = u16(m); channels = u16(m + 2); rate = u32(m + 4); bits = u16(m + 14);
+            if (format == 0xFFFE && len >= 26) format = u16(m + 24);
+            skip -= want;
+        }
+        if (skip && std::fseek(f, (long)skip, SEEK_CUR) != 0) return nullptr;
+    }
+    const bool isFloat = format == 3 && bits == 32;
+    if (channels < 1 || channels > 16 || rate < 1000 || rate > 400000) return nullptr;
+    if (!isFloat && !(format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32))) return nullptr;
+    const size_t bytes = bits / 8, block = bytes * channels, most = (size_t)(maxSeconds * (float)rate);
+    size_t frames = len == 0 ? most : std::min((size_t)len / block, most);      // 0: a recorder that never closed the file
+    std::unique_ptr<Sample> s(new Sample);
+    std::vector<uint8_t> buf(block * 4096);
+    while (frames > 0) {
+        const size_t got = std::fread(buf.data(), block, std::min<size_t>(4096, frames), f);
+        if (!got) break;
+        for (size_t i = 0; i < got; ++i) {
+            float sum = 0;
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                const uint8_t* p = &buf[i * block + ch * bytes];
+                float v;
+                if (isFloat) { const uint32_t u = u32(p); std::memcpy(&v, &u, 4); }
+                else if (bits == 8) v = (float)((int)p[0] - 128) / 128.f;
+                else if (bits == 16) v = (float)(int16_t)u16(p) / 32768.f;
+                else if (bits == 24) v = (float)((int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) >> 8) / 8388608.f;
+                else v = (float)(int32_t)u32(p) / 2147483648.f;
+                if (v == v) sum += mpc::clamp(v, -4.f, 4.f) / (float)channels;
+            }
+            s->x.push_back(sum);
+        }
+        frames -= got;
+    }
+    if (s->x.size() < 64) return nullptr;
+    s->rate = (float)rate;
+    findOnsets(*s);
+    return s.release();
+}
+
+// The user's files, from any folder of any drive: the browser on the FILES page (gc_browser.h) runs on the worker. The
+// File knob goes through the WAVs of the open folder; while the browser shows the drives it goes through Content/User
+// and "Speckz Samples" at the top of the plugin's drive, as 0.1.0 did.
 class Files {
 public:
     Files()
@@ -98,6 +198,7 @@ public:
         }
         for (int l = 0; l < 8; ++l) { next_[l] = nullptr; used_[l] = nullptr; old_[l] = nullptr; loaded_[l] = false; pick_[l] = -1; }
         scan();
+        copyRows();
         thread_ = std::thread([this] { run(); });
     }
     ~Files()
@@ -116,7 +217,22 @@ public:
     bool hasOld(int lane) const { return old_[lane].load() != nullptr; }
     // audio thread: the Your File knob
     void pick(int lane, int index) { pick_[lane].store(index); }
-    void rescan() { rescan_.store(true); }
+    // audio thread: keys of the browser (gcb bits); a tapped file goes to `lane`
+    void press(unsigned keys, int lane) { pressLane_.store(lane); keys_.fetch_or(keys); }
+    bool newRows() { return rowsNew_.exchange(false); }
+    // audio thread: a tapped file is in place now (once per tap); `at` is where the File knob stands for it
+    bool tapped(int lane, float& at)
+    {
+        if (!tapped_[lane].load() || next_[lane].load() != nullptr) return false;
+        tapped_[lane].store(false);
+        at = tapAt_[lane].load();
+        return true;
+    }
+    std::string row(int r)                                      // 0..7 the rows, 8 where we are
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        return rows_[mpc::clamp(r, 0, gcb::kRows)];
+    }
     int count() const { return count_.load(); }
     // any thread
     void setPath(int lane, const std::string& p)
@@ -124,6 +240,7 @@ public:
         std::lock_guard<std::mutex> g(lock_);
         want_[lane] = p;
         dirty_[lane] = true;
+        tapped_[lane].store(false);
     }
     std::string path(int lane)
     {
@@ -134,7 +251,7 @@ public:
     {
         std::lock_guard<std::mutex> g(lock_);
         if (want_[lane].empty()) return "No file";
-        const std::string b = baseName(want_[lane]);
+        const std::string b = stemOf(want_[lane]);
         return (loaded_[lane] || dirty_[lane]) ? b : "Missing: " + b;
     }
     std::string listName(float v)
@@ -143,7 +260,7 @@ public:
         const int i = (int)(v * (float)list_.size() + 0.5f);
         if (list_.empty()) return "No files";
         if (i <= 0) return "None";
-        return baseName(list_[(size_t)std::min(i, (int)list_.size()) - 1]);
+        return stemOf(list_[(size_t)std::min(i, (int)list_.size()) - 1]);
     }
     int changes() const { return changes_.load(); }
 
@@ -155,24 +272,58 @@ private:
         for (const std::string& dir : {mpc::contentPath("User"), root + "/../../Speckz Samples"}) {
             if (DIR* d = opendir(dir.c_str())) {
                 while (dirent* e = readdir(d)) {
-                    std::string n = e->d_name;
-                    if (n.size() < 5 || n[0] == '.') continue;
-                    std::string end = n.substr(n.size() - 4);
-                    for (auto& c : end) c = (char)std::tolower((unsigned char)c);
-                    if (end == ".wav" && out.size() < 500) out.push_back(dir + "/" + n);
+                    const std::string n = e->d_name;
+                    if (n[0] != '.' && isWav(n) && out.size() < 500) out.push_back(dir + "/" + n);
                 }
                 closedir(d);
             }
         }
         std::sort(out.begin(), out.end());
+        setList(out);
+    }
+    void setList(const std::vector<std::string>& v)
+    {
         std::lock_guard<std::mutex> g(lock_);
-        list_ = out;
+        list_ = v;
         count_.store((int)list_.size());
+    }
+    void copyRows()
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        for (int r = 0; r < gcb::kRows; ++r) rows_[r] = browser_.row(r);
+        rows_[gcb::kRows] = browser_.where();
+    }
+    void browse(unsigned keys)
+    {
+        const int l = mpc::clamp(pressLane_.load(), 0, 7);
+        const std::string p = browser_.run(keys);
+        if (browser_.atDrives()) scan();
+        else setList(browser_.files());
+        if (!p.empty()) {
+            if (Sample* s = readSample(p)) {
+                int at = 0;
+                {
+                    std::lock_guard<std::mutex> g(lock_);
+                    want_[l] = p;
+                    dirty_[l] = false;
+                    loaded_[l] = true;
+                    for (size_t i = 0; i < list_.size(); ++i) if (list_[i] == p) at = (int)i + 1;
+                    tapAt_[l].store(list_.empty() ? 0.f : (float)at / (float)list_.size());
+                }
+                pick_[l].store(-1);
+                delete next_[l].exchange(s);
+                tapped_[l].store(true);
+                browser_.say("Lane " + std::to_string(l + 1) + ": " + gcb::fit(stemOf(p), 28));
+            } else browser_.say("Cannot read that WAV file");
+        }
+        copyRows();
+        rowsNew_.store(true);
+        changes_.fetch_add(1);
     }
     void run()
     {
         while (!quit_.load()) {
-            if (rescan_.exchange(false)) { scan(); changes_.fetch_add(1); }
+            if (const unsigned keys = keys_.exchange(0)) browse(keys);
             for (int l = 0; l < 8; ++l) {
                 if (done_[l].exchange(false)) delete old_[l].exchange(nullptr);
                 const int k = pick_[l].exchange(-1);
@@ -187,7 +338,7 @@ private:
                     if (dirty_[l] && next_[l].load() == nullptr) { p = want_[l]; load = true; }
                 }
                 if (!load) continue;
-                Sample* s = p.empty() ? nullptr : readSample(p);
+                Sample* s = p.empty() ? nullptr : readSample(findAgain(p));
                 const bool ok = s != nullptr;
                 if (!s) s = new Sample;                       // empty = fall back to the built-in crumb
                 {
@@ -207,7 +358,12 @@ private:
     Sample* used_[8] = {};
     std::atomic<bool> done_[8] = {};
     std::atomic<int> pick_[8], count_{0}, changes_{0};
-    std::atomic<bool> quit_{false}, rescan_{false};
+    std::atomic<bool> quit_{false}, rowsNew_{false}, tapped_[8] = {};
+    std::atomic<unsigned> keys_{0};
+    std::atomic<int> pressLane_{0};
+    std::atomic<float> tapAt_[8] = {};
+    gcb::Browser browser_{isWav, 22, 4};                        // the worker's; the screen reads rows_
+    std::string rows_[gcb::kRows + 1];
     std::mutex lock_;
     std::string want_[8];
     bool dirty_[8] = {}, loaded_[8] = {};

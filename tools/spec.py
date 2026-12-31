@@ -103,6 +103,16 @@ for i, n in (("fpos", "Position"), ("fjit", "Jitter"), ("fgr", "Grains"), ("frev
 for l in range(8):
     add("name%d" % (l + 1), "Lane %d Sound" % (l + 1), F, 0.0)
 
+# ---- 0.2.0: the file browser on FILES (rows, keys; the plugin puts each key back up), then its texts
+for r in range(8):
+    add("br_%d" % (r + 1), "Browser Row %d" % (r + 1), A)
+add("br_up", "Browser Up", A)
+add("br_prev", "Browser Page Back", A)
+add("br_next", "Browser Page On", A)
+for r in range(8):
+    add("br_n%d" % (r + 1), "Browser Text %d" % (r + 1), F, 0.0)
+add("br_where", "Browser Folder", F, 0.0)
+
 IDS = [p[0] for p in P]
 INDEX = {p[0]: i for i, p in enumerate(P)}
 assert len(set(IDS)) == len(IDS)
