@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "speckz",
+  "kind": "instrument",
+  "style": "drum-machine",
+  "family": "Synth",
+  "tags": ["drums", "glitch", "microsound", "granular", "sequencer", "generative", "percussion"],
+  "clap": ["instrument", "drum", "stereo"],
+  "vst3": "Instrument|Synth"
+}

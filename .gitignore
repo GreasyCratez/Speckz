@@ -1,0 +1,12 @@
+build/
+dist/
+skins/
+__pycache__/
+release/
+tools/stomp3d/__pycache__/
+**/DESIGN.md
+**/HANDOFF.md
+**/[Hh][Aa][Nn][Dd][Bb][Oo][Oo][Kk]*.md
+*.log
+*.blend1
+!Content/Crumbs/*.wav

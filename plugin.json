@@ -1,0 +1,18 @@
+{
+  "name": "Speckz",
+  "manufacturer": "GreasyCratez",
+  "version": "0.1.0",
+  "sdk-version": "1.2",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "Spkz",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Synth",
+  "file32": "VST/speckz-arm32.so",
+  "file64": "VST/speckz-arm64.so",
+  "description": "A micro-sound rhythm machine: eight lanes of specks (ticks, pips, thuds, dust, pulsars, glass, crumbs of your own files) on a 16-step sequencer with chance, retrig and micro-loops.",
+  "author": "GreasyCratez",
+  "url": "https://greasy.wtf/cratez",
+  "license": "MIT"
+}
